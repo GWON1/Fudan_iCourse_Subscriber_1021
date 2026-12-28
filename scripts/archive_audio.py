@@ -10,7 +10,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 import requests
-from main import login_with_retry
+from main import _check_session, login_with_retry
 from src.api.icourse import ICourseClient
 
 
@@ -33,6 +33,9 @@ def supply_audio(client, course_id, sub_id, target, work):
     if not urls:
         raise Unavailable("no released MP4 link")
     media = work / "media.mp4"
+    # The second published camera track commonly carries the classroom microphone.
+    if len(urls) >= 2:
+        urls[0], urls[1] = urls[1], urls[0]
     for u in urls:
         media.unlink(missing_ok=True)
         with client.vpn.get(u, stream=True, allow_redirects=False, timeout=(20, 75)) as stream:
@@ -78,6 +81,7 @@ def main():
     report = []
     vpn = login_with_retry(max_attempts=3)
     client = ICourseClient(vpn)
+    _check_session(client)
     course = client.get_course_detail(course_id)
     seen = set()
     with tempfile.TemporaryDirectory() as tmp:
@@ -96,7 +100,15 @@ def main():
                     raise Unavailable("no released playback")
                 with tempfile.TemporaryDirectory(dir=tmp) as lecture_dir:
                     work = Path(lecture_dir)
-                    dest, duration = supply_audio(client,course_id,sid,work / f"{day}_{sid}",work)
+                    target = work / f"{day}_{sid}"
+                    _check_session(client)
+                    try:
+                        dest, duration = supply_audio(client, course_id, sid, target, work)
+                    except (requests.RequestException, Unavailable):
+                        if client.check_alive():
+                            raise
+                        _check_session(client)
+                        dest, duration = supply_audio(client, course_id, sid, target, work)
                     with dest.open("rb") as audio:
                         checksum = hashlib.file_digest(audio,"sha256").hexdigest()
                     sealed = out / (dest.name + ".cms")
