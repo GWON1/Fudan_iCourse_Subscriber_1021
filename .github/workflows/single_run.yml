@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       course_ids:
-        description: "Comma-separated course IDs to process (e.g. 30004,30005)"
+        description: "Comma-separated course IDs, or saved:course title|teacher for a previously synced course"
         required: true
         type: string
       use_official_transcript:
@@ -173,7 +173,30 @@ jobs:
           DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_BASE_URL: ${{ secrets.GEMINI_BASE_URL }}
-        run: python -u main.py
+        run: |
+          if [[ "$COURSE_IDS" == saved:* ]]; then
+            resolved=$(python - <<'PY'
+          import os
+          import sqlite3
+
+          title, sep, teacher = os.environ["COURSE_IDS"][6:].partition("|")
+          if not sep or not title.strip() or not teacher.strip():
+              raise SystemExit("Enter saved:course title|teacher")
+          with sqlite3.connect("file:data/icourse.db?mode=ro", uri=True) as db:
+              rows = db.execute(
+                  "SELECT course_id FROM courses WHERE trim(title)=? AND trim(teacher)=?",
+                  (title.strip(), teacher.strip()),
+              ).fetchall()
+          if len(rows) != 1 or not str(rows[0][0]).isascii() or not str(rows[0][0]).isdigit():
+              raise SystemExit("Expected exactly one previously synced course with a numeric ID")
+          print(rows[0][0])
+          PY
+            )
+            echo "::add-mask::$resolved"
+            export COURSE_IDS="$resolved"
+            echo "Matched exactly one previously synced course."
+          fi
+          python -u main.py
 
       - name: Deploy database to data branch
         if: always()
