@@ -14,6 +14,7 @@ on:
           - HTML
           - PDF
           - Markdown
+          - Sources
         default: 'HTML'
       sub_ids:
         description: "Optional comma-separated lecture sub_ids to filter (default: all summarized lectures)"
@@ -127,9 +128,13 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           EXPORT_COURSE_ID: ${{ inputs.course_id }}
+          EXPORT_TYPE: ${{ inputs.export_type }}
           EXPORT_SUB_IDS: ${{ inputs.sub_ids }}
         run: |
-          case "${{ inputs.export_type }}" in
+          case "$EXPORT_TYPE" in
+            "Sources")
+              EXPORT_FLAG="--sources"
+              ;;
             "HTML")
               EXPORT_FLAG=""
               ;;

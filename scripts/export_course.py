@@ -184,6 +184,47 @@ def _safe_filename(title: str) -> str:
     return "".join(c if c.isalnum() or c in " _-" else "_" for c in title)
 
 
+def _send_sources(db, selector, sub_ids):
+    """Email stored course material without requiring an AI summary."""
+    if selector.startswith("saved:"):
+        title, sep, teacher = selector[6:].partition("|")
+        if not sep:
+            raise SystemExit("Expected saved:title|teacher")
+        rows = db.conn.execute(
+            "SELECT course_id, title FROM courses WHERE trim(title)=? AND trim(teacher)=?",
+            (title.strip(), teacher.strip()),
+        ).fetchall()
+    else:
+        rows = db.conn.execute(
+            "SELECT course_id, title FROM courses WHERE course_id=?", (selector,)
+        ).fetchall()
+    if len(rows) != 1:
+        raise SystemExit("Expected one matching course")
+    course_id, title = rows[0]
+    files = []
+    lectures = db.conn.execute(
+        "SELECT sub_id, date, transcript FROM lectures WHERE course_id=? ORDER BY date, sub_id",
+        (course_id,),
+    )
+    for sub_id, date, transcript in lectures:
+        if sub_ids and str(sub_id) not in sub_ids:
+            continue
+        pages = db.conn.execute(
+            "SELECT page_num, text FROM ppt_pages WHERE sub_id=? AND ocr_status='done' "
+            "AND length(trim(text))>0 ORDER BY page_num", (sub_id,)
+        )
+        slides = "\n".join(f"[{n}] {t}" for n, t in pages)
+        if not (transcript or slides):
+            continue
+        source = f"# {title} {date}\n\n## Transcript\n{transcript or ''}\n\n## Slides (OCR)\n{slides}\n"
+        files.append((source.encode("utf-8"), f"{date}_{sub_id}.md"))
+        print(f"Source {date}: {len(transcript or '')} transcript chars, {len(slides)} slide chars")
+    if not files:
+        raise SystemExit("No stored sources for the selection")
+    _send_md_email(f"[FiCS Sources] {title} ({len(files)})", files)
+    print(f"Sent {len(files)} source attachments")
+
+
 def _query_course(db: Database, course_id: str,
                   sub_ids: list[str] | None = None) -> tuple[str, str, list[dict]] | None:
     """Return ``(course_title, teacher, lectures)`` for *course_id*.
@@ -253,6 +294,7 @@ def main():
         "--db", default="data/icourse.db",
         help="Database path (default: data/icourse.db)",
     )
+    parser.add_argument("--sources", action="store_true", help="Email stored transcripts and slide text")
     args = parser.parse_args()
 
     if not os.path.isfile(args.db):
@@ -275,6 +317,10 @@ def main():
     if not config.SMTP_EMAIL or not config.SMTP_PASSWORD or not config.RECEIVER_EMAIL:
         print("Email configuration incomplete. Set SMTP_EMAIL, SMTP_PASSWORD, RECEIVER_EMAIL.")
         sys.exit(1)
+
+    if args.sources:
+        _send_sources(db, args.course_id, sub_ids)
+        return
 
     if args.pdf:
         try:
