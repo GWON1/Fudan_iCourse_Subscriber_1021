@@ -29,19 +29,25 @@ def supply_audio(client, course_id, sub_id, target, work):
     info = record.get("data") or {}
     choices = [v.get("preview_url") for v in (info.get("video_list") or {}).values() if isinstance(v, dict)]
     choices.extend((info.get("playurl") or {}).values())
-    urls = list(dict.fromkeys(u for u in choices if isinstance(u, str) and urlsplit(u).scheme in ("https", "http") and urlsplit(u).path.lower().endswith(".mp4")))
+    urls = list(dict.fromkeys(u for u in choices if isinstance(u, str) and urlsplit(u).scheme in ("https", "http")))
     if not urls:
-        raise Unavailable("no released MP4 link")
+        raise Unavailable("no playback URL in the published player listing")
     media = work / "media.mp4"
     # The second published camera track commonly carries the classroom microphone.
     if len(urls) >= 2:
         urls[0], urls[1] = urls[1], urls[0]
     for u in urls:
+        if urlsplit(u).path.lower().endswith((".m3u8", ".mpd")):
+            continue  # Keep segmented playback in the official player.
         media.unlink(missing_ok=True)
         with client.vpn.get(u, stream=True, allow_redirects=False, timeout=(20, 75)) as stream:
             mime = stream.headers.get("Content-Type", "").split(";")[0].lower()
-            if stream.status_code != 200 or mime not in {"video/mp4", "audio/mp4", "application/octet-stream", "binary/octet-stream"}:
+            if stream.status_code != 200:
                 raise Unavailable(f"player response HTTP {stream.status_code} ({mime})")
+            if mime not in {"video/mp4", "audio/mp4", "audio/mpeg", "audio/aac", "audio/wav", "audio/x-wav",
+                            "audio/ogg", "video/webm", "audio/webm", "video/quicktime",
+                            "application/octet-stream", "binary/octet-stream"}:
+                continue
             size = stream.headers.get("Content-Length", "")
             if size.isdecimal() and int(size) + 700_000_000 > shutil.disk_usage(work).free:
                 raise Unavailable("runner disk too small for this track")
@@ -62,7 +68,7 @@ def supply_audio(client, course_id, sub_id, target, work):
         if actual < 1 or abs(expected-actual) > max(3, expected * 0.002):
             raise Unavailable("audio duration mismatch")
         return dest, actual
-    raise Unavailable("no audio track in the released MP4s")
+    raise Unavailable("no downloadable audio track in the published player listing")
 
 
 def probe(path):
@@ -75,6 +81,9 @@ def main():
     month = os.environ["ARCHIVE_MONTH"]
     if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
         raise ValueError("Expected YYYY-MM")
+    selected_day = os.environ.get("AUDIO_SAMPLE_DATE", "").strip()
+    if selected_day and not re.fullmatch(re.escape(month) + r"-[0-9]{2}", selected_day):
+        raise ValueError("Requested date must fall in the archive month")
     course_id = os.environ["COURSE_IDS"]
     out = Path("sealed-recordings")
     out.mkdir(exist_ok=True)
@@ -89,7 +98,7 @@ def main():
         cert.write_text(os.environ["AUDIO_RECIPIENT_CERT"],encoding="ascii")
         for item in sorted(course["lectures"], key=lambda l: (l["date"],str(l["sub_id"]))):
             day, sid = item["date"], str(item["sub_id"])
-            if not day.startswith(month+"-") or sid in seen:
+            if not day.startswith(month+"-") or (selected_day and day != selected_day) or sid in seen:
                 continue
             seen.add(sid)
             if not sid.isdecimal() or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",day):
