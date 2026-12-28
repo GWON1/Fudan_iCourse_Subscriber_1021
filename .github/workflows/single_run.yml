@@ -7,6 +7,10 @@ on:
         description: "Comma-separated course IDs, or saved:course title|teacher for a previously synced course"
         required: true
         type: string
+      audio_sample_date:
+        description: "Optional YYYY-MM-DD to test a released recording and transcribe a 90-second sample"
+        type: string
+        required: false
       use_official_transcript:
         description: "Use official iCourse transcripts instead of ASR"
         required: false
@@ -162,6 +166,7 @@ jobs:
           StuId: ${{ secrets.STUID }}
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+          AUDIO_SAMPLE_DATE: ${{ inputs.audio_sample_date }}
           COURSE_IDS: ${{ inputs.course_ids }}
           USE_OFFICIAL_TRANSCRIPT: ${{ inputs.use_official_transcript && '1' || '' }}
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
@@ -196,10 +201,14 @@ jobs:
             export COURSE_IDS="$resolved"
             echo "Matched exactly one previously synced course."
           fi
-          python -u main.py
+          if [[ -n "$AUDIO_SAMPLE_DATE" ]]; then
+            python -u -m scripts.check_audio
+          else
+            python -u main.py
+          fi
 
       - name: Deploy database to data branch
-        if: always()
+        if: always() && inputs.audio_sample_date == ''
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
