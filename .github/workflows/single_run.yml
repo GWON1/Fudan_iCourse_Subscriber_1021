@@ -7,6 +7,14 @@ on:
         description: "Comma-separated course IDs, or saved:course title|teacher for a previously synced course"
         required: true
         type: string
+      archive_month:
+        description: "Save released course audio for YYYY-MM"
+        type: string
+        required: false
+      audio_recipient_cert:
+        description: "Public PEM certificate for encrypting the audio transfer"
+        type: string
+        required: false
       audio_sample_date:
         description: "Optional YYYY-MM-DD to test a released recording and transcribe a 90-second sample"
         type: string
@@ -166,6 +174,8 @@ jobs:
           StuId: ${{ secrets.STUID }}
           UISPsw: ${{ secrets.UISPSW }}
           UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+          ARCHIVE_MONTH: ${{ inputs.archive_month }}
+          AUDIO_RECIPIENT_CERT: ${{ inputs.audio_recipient_cert }}
           AUDIO_SAMPLE_DATE: ${{ inputs.audio_sample_date }}
           COURSE_IDS: ${{ inputs.course_ids }}
           USE_OFFICIAL_TRANSCRIPT: ${{ inputs.use_official_transcript && '1' || '' }}
@@ -201,14 +211,25 @@ jobs:
             export COURSE_IDS="$resolved"
             echo "Matched exactly one previously synced course."
           fi
-          if [[ -n "$AUDIO_SAMPLE_DATE" ]]; then
+          if [[ -n "$ARCHIVE_MONTH" ]]; then
+            python -u -m scripts.archive_audio
+          elif [[ -n "$AUDIO_SAMPLE_DATE" ]]; then
             python -u -m scripts.check_audio
           else
             python -u main.py
           fi
 
+      - name: Transfer encrypted course audio
+        if: always() && inputs.archive_month != '' && hashFiles('sealed-recordings/manifest.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: course-audio-${{ inputs.archive_month }}
+          path: sealed-recordings/
+          retention-days: 2
+          compression-level: 0
+
       - name: Deploy database to data branch
-        if: always() && inputs.audio_sample_date == ''
+        if: always() && inputs.audio_sample_date == '' && inputs.archive_month == ''
         env:
           STUID: ${{ secrets.STUID }}
           UISPSW: ${{ secrets.UISPSW }}
