@@ -67,8 +67,23 @@ def supply_audio(client, course_id, sub_id, target, work):
         expected = float(audio.get("duration") or actual)
         if actual < 1 or abs(expected-actual) > max(3, expected * 0.002):
             raise Unavailable("audio duration mismatch")
-        return dest, actual
-    raise Unavailable("no downloadable audio track in the published player listing")
+        # A released camera video can contain only room noise on its audio track.
+        # Try the other published camera tracks before accepting an empty recording.
+        audible = False
+        for offset in (actual*0.2, actual*0.4, actual*0.6, actual*0.8):
+            check = subprocess.run(
+                ["ffmpeg", "-nostdin", "-hide_banner", "-ss", str(offset),
+                 "-i", str(dest), "-t", "12", "-af", "volumedetect", "-f", "null", "-"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+            levels = re.findall(r"max_volume:\s*(-?[0-9.]+) dB",
+                                check.stderr.decode("utf8", "replace"))
+            if levels and float(levels[-1]) > -60:
+                audible = True
+                break
+        if audible:
+            return dest, actual
+        dest.unlink(missing_ok=True)
+    raise Unavailable("no audible track in the released camera recordings")
 
 
 def probe(path):
