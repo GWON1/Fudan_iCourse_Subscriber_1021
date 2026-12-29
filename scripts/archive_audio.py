@@ -92,6 +92,61 @@ def probe(path):
     return json.loads(result.stdout)
 
 
+def catalog_course(client, spec, month):
+    """Only select one exact teacher/title with lectures in the requested term."""
+    import sqlite3
+    from src.runtime import config
+
+    title, sep, teacher = spec.removeprefix("catalog:").partition("|")
+    if not (sep and title.strip() and teacher.strip()):
+        raise SystemExit("Expected catalog:title|teacher")
+    title, teacher = title.strip(), teacher.strip()
+    year = int(month[:4])
+    fall = int(month[-2:]) >= 8
+    start = year if fall else year - 1
+    term_name = f"{start}-{start+1}{1 if fall else 2}"
+    def same(row):
+        return (str(row.get("title") or "").strip() == title
+                and str(row.get("teacher") or row.get("realname") or "").strip() == teacher)
+    ids = set()
+    if Path("data/icourse.db").is_file():
+        with sqlite3.connect("file:data/icourse.db?mode=ro", uri=True) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='all_courses'").fetchone():
+                ids.update(str(r[0]) for r in db.execute(
+                    "SELECT course_id FROM all_courses WHERE trim(term)=? AND trim(title)=? AND trim(teacher)=?",
+                    (term_name, title, teacher)))
+    if not ids:
+        print("No exact cached match. Checking course center for the requested title.", flush=True)
+        url = client.base_url + "/portal/courseapi/v3/multi-search/get-course-list"
+        query = {"tenant":config.TENANT_CODE, "title":title, "page":1, "per_page":100}
+        response = client.vpn.get(url, params=query)
+        response.raise_for_status()
+        listing = response.json()
+        if listing.get("code") != 0:
+            raise SystemExit("Course center query unavailable")
+        entries = (listing.get("data") or {}).get("list", [])
+        found = [r for r in entries if same(r)]
+        print("Matches by title and teacher:",len(found), "current term:",term_name, flush=True)
+        ids.update(str(r.get("id") or r.get("course_id")) for r in found
+                   if str(r.get("term_name","")).strip() == term_name)
+        if not ids and not any(str(r.get("term_name","")).strip() == term_name for r in entries):
+            for item in client.discover_terms():
+                if item["name"].strip() == term_name:
+                    ids.update(str(r["course_id"]) for r in client.list_semester_courses(item["code"]) if same(r))
+                    break
+    if len(ids) != 1 or not re.fullmatch("[0-9]+", next(iter(ids))):
+        raise SystemExit(f"Requested term has {len(ids)} matches. Need one exact class.")
+    cid = ids.pop()
+    course = client.get_course_detail(cid)
+    if not same(course):
+        raise SystemExit("Course details did not confirm teacher and title")
+    dates = [i["date"] for i in course["lectures"]]
+    print("Verified title and teacher. Scheduled lectures:",len(dates), "marked for playback:",
+          sum(bool(i["has_playback"]) for i in course["lectures"]),flush=True)
+    print("By month:",{m:sum(d.startswith(m) for d in dates) for m in sorted({d[:7] for d in dates})},flush=True)
+    return cid, course
+
+
 def main():
     month = os.environ["ARCHIVE_MONTH"]
     if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
@@ -106,7 +161,10 @@ def main():
     vpn = login_with_retry(max_attempts=3)
     client = ICourseClient(vpn)
     _check_session(client)
-    course = client.get_course_detail(course_id)
+    if course_id.startswith("catalog:"):
+        course_id, course = catalog_course(client, course_id, month)
+    else:
+        course = client.get_course_detail(course_id)
     seen = set()
     with tempfile.TemporaryDirectory() as tmp:
         cert = Path(tmp,"recipient.crt")
