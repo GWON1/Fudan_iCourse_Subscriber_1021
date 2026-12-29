@@ -169,6 +169,12 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         cert = Path(tmp,"recipient.crt")
         cert.write_text(os.environ["AUDIO_RECIPIENT_CERT"],encoding="ascii")
+        if os.environ["COURSE_IDS"].startswith("catalog:"):
+            # Provide the course page to the owner even if no replay is available.
+            subprocess.run(["openssl","cms","-encrypt","-aes-256-gcm","-binary",
+                            "-outform","DER","-out",str(out/"course-id.cms"),str(cert)],
+                           input=course_id.encode("ascii"),check=True)
+
         for item in sorted(course["lectures"], key=lambda l: (l["date"],str(l["sub_id"]))):
             day, sid = item["date"], str(item["sub_id"])
             if not day.startswith(month+"-") or (selected_day and day != selected_day) or sid in seen:
