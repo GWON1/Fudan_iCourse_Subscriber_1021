@@ -18,7 +18,7 @@ class Unavailable(Exception):
     pass
 
 
-def supply_audio(client, course_id, sub_id, target, work):
+def published_tracks(client, course_id, sub_id):
     url = client.base_url + "/courseapi/v3/portal-home-setting/get-sub-info"
     r = client.vpn.get(url, params={"course_id": course_id, "sub_id": sub_id})
     if r.status_code != 200:
@@ -32,6 +32,11 @@ def supply_audio(client, course_id, sub_id, target, work):
     urls = list(dict.fromkeys(u for u in choices if isinstance(u, str) and urlsplit(u).scheme in ("https", "http")))
     if not urls:
         raise Unavailable("no playback URL in the published player listing")
+    return urls
+
+
+def supply_audio(client, course_id, sub_id, target, work, urls=None):
+    urls = urls or published_tracks(client, course_id, sub_id)
     media = work / "media.mp4"
     # The second published camera track commonly carries the classroom microphone.
     if len(urls) >= 2:
@@ -147,6 +152,101 @@ def catalog_course(client, spec, month):
     return cid, course
 
 
+
+def sample_pair(client, course_id, course, day, cert, out, work):
+    """Export one authorized lecture, including every published slide change."""
+    import io
+    import time
+    import zipfile
+    from PIL import Image
+    from src.runtime import config
+
+    lectures = sorted((x for x in course["lectures"] if x["has_playback"]),
+                      key=lambda x: (x["date"] != day, x["date"]))
+    if not lectures or lectures[0]["date"] != day:
+        raise SystemExit("Requested lecture not released")
+    first = lectures[0]
+    checks = []
+    selected = None
+    for entry in lectures:
+        sid = str(entry["sub_id"])
+        status = {"date": entry["date"]}
+        checks.append(status)
+        try:
+            urls = published_tracks(client, course_id, sid)
+            urls = [u for u in urls if not urlsplit(u).path.lower().endswith((".m3u8", ".mpd"))]
+            status["tracks"] = len(urls)
+            if not urls:
+                continue
+            pages = client.get_ppt_list(course_id, sid)
+            status["slides"] = len(pages)
+            if pages:
+                selected = entry, urls, pages
+                break
+        except Unavailable as exc:
+            status["reason"] = str(exc)
+        except (ValueError, RuntimeError, requests.RequestException) as exc:
+            status["reason"] = type(exc).__name__
+        time.sleep(0.3)
+    if selected is None:
+        selected = first, [], client.get_ppt_list(course_id, str(first["sub_id"]))
+    entry, urls, pages = selected
+    report = {"date": entry["date"], "slide_count": len(pages), "slides": [],
+              "listed_lectures": len(course["lectures"]), "with_replay": len(lectures),
+              "availability": checks, "audio": None}
+    packet = work / "sample.zip"
+    with zipfile.ZipFile(packet, "w") as z:
+        if urls:
+            try:
+                dest, duration = supply_audio(client, course_id, str(entry["sub_id"]),
+                                              work / "recording", work, urls=urls)
+                z.write(dest, dest.name)
+                report["audio"] = {"file": dest.name, "seconds": round(duration, 3),
+                                   "sha256": hashlib.sha256(dest.read_bytes()).hexdigest()}
+            except (Unavailable, ValueError, OSError, subprocess.SubprocessError,
+                    requests.RequestException) as exc:
+                report["audio_error"] = str(exc) if isinstance(exc, Unavailable) else type(exc).__name__
+        print("Audio saved:", bool(report["audio"]), "Slide entries:", len(pages), flush=True)
+        for number, page in enumerate(pages, 1):
+            sec = int(page["created_sec"])
+            row = {"number": number, "sec": sec, "created_ms": int(page["created_ms"])}
+            report["slides"].append(row)
+            url = page["pptimgurl"]
+            for attempt in range(3):
+                try:
+                    get = client.vpn.get_raw if url.startswith(config.WEBVPN_BASE) else client.vpn.get
+                    r = get(url, timeout=18)
+                    r.raise_for_status()
+                    data = r.content
+                    with Image.open(io.BytesIO(data)) as im:
+                        ext = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}[im.format]
+                        im.load()
+                        size = list(im.size)
+                    name = f"slides/{number:04d}_{sec:06d}.{ext}"
+                    z.writestr(name, data)
+                    row.update(file=name, pixels=size, sha256=hashlib.sha256(data).hexdigest())
+                    row.pop("error", None)
+                    break
+                except (requests.RequestException, KeyError, ValueError, OSError) as exc:
+                    row["error"] = type(exc).__name__
+                    if attempt == 0 and not client.check_alive():
+                        _check_session(client)
+                    if attempt < 2:
+                        time.sleep(1 + attempt)
+            if number % 20 == 0:
+                print("Processed", number, "slide entries", flush=True)
+        z.writestr("index.json", json.dumps(report, indent=2))
+    print("Verified images:", sum("file" in x for x in report["slides"]), flush=True)
+    encrypted = work / "sample.cms"
+    subprocess.run(["openssl", "cms", "-encrypt", "-aes-256-gcm", "-binary",
+                    "-outform", "DER", "-in", str(packet), "-out", str(encrypted),
+                    str(cert)], check=True)
+    with encrypted.open("rb") as src:
+        digest = hashlib.file_digest(src, "sha256").hexdigest()
+    shutil.move(encrypted, out / "sample.cms")
+    (out / "manifest.json").write_text(json.dumps({"sha256": digest}), encoding="ascii")
+
+
 def main():
     month = os.environ["ARCHIVE_MONTH"]
     if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
@@ -169,6 +269,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         cert = Path(tmp,"recipient.crt")
         cert.write_text(os.environ["AUDIO_RECIPIENT_CERT"],encoding="ascii")
+        if selected_day:
+            return sample_pair(client, course_id, course, selected_day, cert, out, Path(tmp))
         if os.environ["COURSE_IDS"].startswith("catalog:"):
             # Provide the course page to the owner even if no replay is available.
             subprocess.run(["openssl","cms","-encrypt","-aes-256-gcm","-binary",
