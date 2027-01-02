@@ -27,11 +27,16 @@ def published_tracks(client, course_id, sub_id):
     if str(record.get("code")) != "0":
         raise Unavailable("playback not released for this account")
     info = record.get("data") or {}
+    urls = listed_urls(info)
+    if not urls:
+        raise Unavailable("no playback URL in the published player listing")
+    return urls
+
+
+def listed_urls(info):
     choices = [v.get("preview_url") for v in (info.get("video_list") or {}).values() if isinstance(v, dict)]
     choices.extend((info.get("playurl") or {}).values())
     urls = list(dict.fromkeys(u for u in choices if isinstance(u, str) and urlsplit(u).scheme in ("https", "http")))
-    if not urls:
-        raise Unavailable("no playback URL in the published player listing")
     return urls
 
 
@@ -237,6 +242,10 @@ def sample_pair(client, course_id, course, day, cert, out, work):
                 print("Processed", number, "slide entries", flush=True)
         z.writestr("index.json", json.dumps(report, indent=2))
     print("Verified images:", sum("file" in x for x in report["slides"]), flush=True)
+    seal_sample(packet, work, out, cert)
+
+
+def seal_sample(packet, work, out, cert):
     encrypted = work / "sample.cms"
     subprocess.run(["openssl", "cms", "-encrypt", "-aes-256-gcm", "-binary",
                     "-outform", "DER", "-in", str(packet), "-out", str(encrypted),
@@ -245,6 +254,87 @@ def sample_pair(client, course_id, course, day, cert, out, work):
         digest = hashlib.file_digest(src, "sha256").hexdigest()
     shutil.move(encrypted, out / "sample.cms")
     (out / "manifest.json").write_text(json.dumps({"sha256": digest}), encoding="ascii")
+
+
+def compare_day(client, spec, day, out):
+    """Compare published player access for two courses in one authenticated session."""
+    import sqlite3
+    import zipfile
+
+    target, title, teacher = spec.removeprefix("compare:").split("|")
+    with sqlite3.connect("file:data/icourse.db?mode=ro", uri=True) as db:
+        ((reference,),) = db.execute("SELECT course_id FROM courses WHERE trim(title)=? AND trim(teacher)=?",
+                                   (title.strip(), teacher.strip())).fetchall()
+    if not all(re.fullmatch("[0-9]+", x) for x in [target, str(reference)]):
+        raise ValueError("Invalid course selection")
+
+    def states(obj):
+        names = r"play|permission|access|allow|auth|limit|student|enroll|join|audit|open|view|watch|share|publish|download|visible|record|review|select|apply|video|buy|public|learn|right|status|attend"
+        return {k: v for k, v in obj.items() if re.search(names, k, re.I)
+                and re.fullmatch("[A-Za-z_]{2,60}", k)
+                and re.fullmatch(r"(?i)true|false|-?[0-9]{1,3}", str(v))}
+
+    def listing(route, **params):
+        r = client.vpn.get(client.base_url + "/courseapi/v3/" + route, params=params)
+        r.raise_for_status()
+        response = r.json()
+        data = response.get("data") or {}
+        status = {"flags": states(data) if isinstance(data, dict) else {}}
+        code = str(response.get("code"))
+        status["code"] = code if re.fullmatch("-?[0-9]{1,8}", code) else "unknown"
+        for key in ("msg", "message", "tip", "reason"):
+            msg = str(response.get(key) or "")
+            if re.fullmatch(r"[\u4e00-\u9fff ，。！、]{2,80}", msg):
+                status[key] = msg
+        return status, data if code == "0" and isinstance(data, dict) else {}
+
+    result = {"date": day}
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        packet = work / "sample.zip"
+        with zipfile.ZipFile(packet, "w") as z:
+            for label, cid in [("target", target), ("reference", str(reference))]:
+                row = result[label] = {}
+                try:
+                    course = client.get_course_detail(cid)
+                    (lecture,) = [v for v in course["lectures"] if v["date"] == day]
+                    sid = str(lecture["sub_id"])
+                    row["replay"] = lecture["has_playback"]
+                    row["course"], detail = listing("multi-search/get-course-detail", course_id=cid)
+                    for months in detail.get("sub_list", {}).values():
+                        for days in months.values():
+                            for items in days.values():
+                                for item in items:
+                                    if str(item.get("id")) == sid:
+                                        row["lecture"] = states(item)
+                    if not row["replay"]:
+                        continue
+                    row["player"], player = listing("portal-home-setting/get-sub-info",
+                                                     course_id=cid, sub_id=sid)
+                    row["tracks"] = 0
+                    if not player:
+                        continue
+                    urls = listed_urls(player)
+                    row["tracks"] = len(urls)
+                    if label != "target":
+                        continue
+                    if urls:
+                        try:
+                            path, seconds = supply_audio(client, cid, sid, work / "recording", work, urls)
+                            z.write(path, path.name)
+                            row["audio_seconds"] = round(seconds, 3)
+                        except Unavailable as exc:
+                            row["audio_error"] = str(exc)
+                    segments = client.get_transcript_segments(sid)
+                    row["official_captions"] = len(segments) if segments is not None else None
+                    if segments:
+                        z.writestr("captions.json", json.dumps(segments, ensure_ascii=False))
+                except (ValueError, RuntimeError, requests.RequestException, OSError, subprocess.SubprocessError) as exc:
+                    row["error"] = type(exc).__name__
+            z.writestr("status.json", json.dumps(result, ensure_ascii=False, indent=2))
+        cert = work / "recipient.crt"
+        cert.write_text(os.environ["AUDIO_RECIPIENT_CERT"], encoding="ascii")
+        seal_sample(packet, work, out, cert)
 
 
 def main():
@@ -261,6 +351,8 @@ def main():
     vpn = login_with_retry(max_attempts=3)
     client = ICourseClient(vpn)
     _check_session(client)
+    if selected_day and course_id.startswith("compare:"):
+        return compare_day(client, course_id, selected_day, out)
     if course_id.startswith("catalog:"):
         course_id, course = catalog_course(client, course_id, month)
     else:
